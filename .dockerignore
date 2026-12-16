@@ -9,3 +9,6 @@ work
 .cache
 
 logs/
+cache/
+transfer/
+*.sqlite3*

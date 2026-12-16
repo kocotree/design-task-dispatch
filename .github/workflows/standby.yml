@@ -1,0 +1,81 @@
+name: Design dispatch standby
+on:
+  push:
+    branches: [platform/standby]
+
+concurrency:
+  group: design-dispatch-standby
+  cancel-in-progress: false
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'kocotree/design-task-dispatch' && startsWith(github.event.head_commit.message, 'deploy(standby):')
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    env:
+      TAG: ghcr.io/kocotree/design-task-dispatch:standby-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build and test without business credentials
+        run: |
+          set -euo pipefail
+          docker build -t "$TAG" .
+          docker build -t dispatch-tests - <<EOF
+          FROM $TAG
+          USER root
+          RUN uv sync --frozen --no-install-project
+          USER app
+          EOF
+          docker network create --internal dispatch-tests
+          export POSTGRES_PASSWORD=$(openssl rand -hex 24)
+          docker run -d --network dispatch-tests --name pg -e POSTGRES_PASSWORD -e POSTGRES_DB=design_task_dispatch_test postgres:18-bookworm
+          for i in {1..30}; do
+            if docker exec pg pg_isready -h 127.0.0.1 -U postgres -d design_task_dispatch_test; then break; fi
+            sleep 1
+          done
+          export VISUAL_TEST_DATABASE_URL="postgresql://postgres:$POSTGRES_PASSWORD@pg:5432/design_task_dispatch_test"
+          docker run --rm --network dispatch-tests -v "$PWD/tests:/app/tests:ro" \
+            -e LIVE_AI_TESTS=0 -e VISUAL_SYNC_ENABLED=0 -e VISUAL_TEST_DATABASE_URL \
+            dispatch-tests .venv/bin/python -m pytest -q -p no:cacheprovider --tb=short -rs
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish only the isolated tag
+        id: push
+        run: |
+          set -euo pipefail
+          result=$(docker push "$TAG")
+          digest=$(sed -nE 's/.*digest: (sha256:[0-9a-f]{64}).*/\1/p' <<< "$result" | tail -1)
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "Image digest $digest" >> "$GITHUB_STEP_SUMMARY"
+
+  standby:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify target and install standby
+        env:
+          SSH_HOST: ${{ vars.SSH_HOST }}
+          SSH_PORT: ${{ vars.SSH_PORT }}
+          SSH_USERNAME: ${{ vars.SSH_USERNAME }}
+          FINGERPRINT: ${{ vars.SSH_HOST_FINGERPRINT }}
+          SSH_KEY: ${{ secrets.KOCOTREE_SSH_PRIVATE_KEY }}
+          BOOTSTRAP: ${{ secrets.DISPATCH_PREPARE_7A3F19 }}
+          DIGEST: ${{ needs.build.outputs.digest }}
+        run: bash ci/publish-standby.sh

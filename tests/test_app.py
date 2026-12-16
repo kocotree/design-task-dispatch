@@ -114,3 +114,25 @@ def test_notification_endpoint_validation_and_failure(settings, monkeypatch):
     assert report.call_count == 1
     assert report.call_args.args[:2] == ('recTest', '组长确认通知')
     dispatcher.submit.assert_not_called()
+
+
+def test_standby_has_no_workers_or_business_routes(settings, monkeypatch):
+    monkeypatch.setenv("DESIGN_DISPATCH_MODE", "standby")
+    monkeypatch.setenv("VISUAL_SYNC_ENABLED", "1")
+    for target in ("app.main.Dispatcher", "app.main.notify_record", "app.main.send_error",
+                   "app.visual_sync.start_visual_sync"):
+        monkeypatch.setattr(target, Mock(side_effect=AssertionError(target)))
+    app = create_app(settings)
+    assert "dispatcher" not in app.extensions
+    client = app.test_client()
+    assert client.get("/health").json == {"status": "ok", "mode": "standby"}
+    for name in ("notify", "task"):
+        result = client.post(f"/webhook/{name}", headers={"X-Webhook-Token": "test-token"},
+                             json={"record_id": "rec123", "event": "leader_confirmed"})
+        assert result.status_code == 503
+
+
+def test_invalid_mode_fails_closed(settings, monkeypatch):
+    monkeypatch.setenv("DESIGN_DISPATCH_MODE", "standy")
+    with pytest.raises(ValueError, match="DESIGN_DISPATCH_MODE"):
+        create_app(settings, Mock())

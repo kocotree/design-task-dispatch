@@ -1,0 +1,10 @@
+# 仅预部署使用。网关只转发健康检查，应用内部仍独立禁用两条业务路由和群监听。
+services:
+  web:
+    environment:
+      DESIGN_DISPATCH_MODE: standby
+      VISUAL_SYNC_ENABLED: "0"
+    labels:
+      design-dispatch.mode: standby
+      traefik.enable: "true"
+      traefik.http.routers.design-dispatch.rule: "Host(`design-dispatch.kktree.cn`) && Path(`/health`) && Method(`GET`)"

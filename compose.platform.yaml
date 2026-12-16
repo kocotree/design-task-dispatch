@@ -1,0 +1,58 @@
+# 新平台专用。旧机的 docker-compose.yaml 和 CD 保持独立。
+name: design-dispatch
+
+x-image: &image
+  image: ${DESIGN_DISPATCH_IMAGE:?请指定已验证的镜像版本或摘要}
+  env_file:
+    - .env.platform
+    - .env
+
+services:
+  migrate:
+    <<: *image
+    profiles: [migrate]
+    mem_limit: 384m
+    entrypoint: [".venv/bin/python", "-m", "app.visual_state"]
+    command: ["migrate"]
+    volumes:
+      - ./transfer:/transfer
+
+  web:
+    <<: *image
+    profiles: [live]
+    restart: unless-stopped
+    mem_limit: 1536m
+    stop_grace_period: 60s
+    environment:
+      TZ: Asia/Shanghai
+      LOG_STDOUT_ONLY: "1"
+      RULES_CACHE_PATH: /app/cache/rules.json
+      FIELD_MAPPING_PATH: /app/config/fields.json
+      RULE_FIELD_MAPPING_PATH: /app/config/rule_fields.json
+      CLASSIFY_PROMPT_PATH: /app/prompts/classify.md
+      VISUAL_SYNC_STORE: postgresql
+      DESIGN_DISPATCH_MODE: "${DESIGN_DISPATCH_MODE:-standby}"
+      # 不继承从旧机复制的长连接开关，也不给运行进程迁移权限。
+      VISUAL_SYNC_ENABLED: "${DESIGN_DISPATCH_ENABLE_SYNC:-0}"
+      MIGRATION_DATABASE_URL: ""
+    volumes:
+      - ./config:/app/config:ro
+      - ./prompts:/app/prompts:ro
+      - ./cache:/app/cache
+    healthcheck:
+      test: ["CMD", ".venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).close()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    networks: [traefik]
+    labels:
+      traefik.enable: "${DESIGN_DISPATCH_INGRESS:-false}"
+      traefik.http.routers.design-dispatch.rule: "Host(`design-dispatch.kktree.cn`)"
+      traefik.http.routers.design-dispatch.entrypoints: websecure
+      traefik.http.routers.design-dispatch.tls.certresolver: letsencrypt
+      traefik.http.services.design-dispatch.loadbalancer.server.port: "8000"
+
+networks:
+  traefik:
+    external: true

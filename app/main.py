@@ -25,6 +25,21 @@ def create_app(settings: Settings | None = None, dispatcher=None) -> Flask:
     load_fields(settings.fields_path)
     app = Flask(__name__)
     app.config["MAX_CONTENT_LENGTH"] = 16 * 1024
+    mode = os.getenv("DESIGN_DISPATCH_MODE", "live")
+    if mode == "standby":
+        # 在创建任务队列、注册通知处理器或启动长连接之前返回。
+        @app.get("/health")
+        def standby_health():
+            return jsonify(status="ok", mode="standby")
+
+        @app.post("/webhook/task")
+        @app.post("/webhook/notify")
+        def unavailable():
+            return jsonify(error="standby"), 503
+
+        return app
+    if mode != "live":
+        raise ValueError("DESIGN_DISPATCH_MODE 必须是 standby 或 live")
     owned = dispatcher is None
     dispatcher = dispatcher or Dispatcher(settings)
     app.extensions["dispatcher"] = dispatcher
