@@ -60,6 +60,12 @@ else
     done
     sed '/^DESIGN_DISPATCH_IMAGE=/d' .env > "$incoming/.env"
 fi
+if [[ -n "$bundle" ]]; then
+    # 精确比对首次交接的配置，不在日志里输出任何文件内容或摘要。
+    printf '%s' "${bundle%%.*}" | base64 -d | cmp -s - <(grep -E '^(FEISHU_|DEEPSEEK_|WEBHOOK_TOKEN=|VISUAL_SYNC_CHAT_ID=)' "$incoming/.env")
+    printf '%s' "${bundle#*.}" | base64 -d | cmp -s - config/notifications.toml
+    echo "Business environment and notification file match the handoff"
+fi
 unset bundle
 printf 'DESIGN_DISPATCH_IMAGE=%s\n' "$image" >> "$incoming/.env"
 chmod 600 "$incoming/.env"
@@ -75,9 +81,13 @@ import sys
 from app.visual_state import postgres
 try:
     with postgres(migrate=True) as db:
-        if (db.info.dbname != "design_task_dispatch" or db.info.port != 5432 or
-                db.execute("SELECT current_user").fetchone() != ("design_task_dispatch_migrator",)):
-            sys.exit("Unexpected migration target")
+        if db.info.dbname != "design_task_dispatch" or db.info.port != 5432:
+            sys.exit("Unexpected migration database or port")
+        # 平台给迁移账号设置了默认角色，建表必须归专库 owner 所有。
+        if db.execute("SELECT session_user, current_user").fetchone() != (
+                "design_task_dispatch_migrator", "design_task_dispatch_owner"):
+            sys.exit("Unexpected migration login or effective role")
+        print("Direct connection, migration login and owner role verified")
 except Exception as exc:
     sys.exit(f"Migration preflight failed ({type(exc).__name__})")
 PY
