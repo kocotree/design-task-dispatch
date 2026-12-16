@@ -28,7 +28,7 @@ jobs:
       - name: Build and test without business credentials
         run: |
           set -euo pipefail
-          docker build -t "$TAG" .
+          docker build --provenance=false -t "$TAG" .
           docker build -t dispatch-tests - <<EOF
           FROM $TAG
           USER root
@@ -55,7 +55,11 @@ jobs:
         id: push
         run: |
           set -euo pipefail
-          result=$(docker push "$TAG")
+          for attempt in 1 2 3; do
+            if result=$(docker push "$TAG"); then break; fi
+            if [[ "$attempt" == 3 ]]; then exit 1; fi
+            sleep 8
+          done
           digest=$(sed -nE 's/.*digest: (sha256:[0-9a-f]{64}).*/\1/p' <<< "$result" | tail -1)
           [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
