@@ -1,0 +1,39 @@
+name: Design dispatch handoff
+on:
+  push:
+    branches: [platform/handoff]
+permissions:
+  contents: read
+concurrency:
+  group: design-dispatch-standby
+  cancel-in-progress: false
+jobs:
+  handoff:
+    if: >-
+      github.repository == 'kocotree/design-task-dispatch' &&
+      github.actor == 'sunny-orb' &&
+      (github.event.head_commit.message == 'handoff: stage' ||
+       github.event.head_commit.message == 'handoff: activate' ||
+       github.event.head_commit.message == 'handoff: verify')
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check pinned host and perform bounded handoff
+        env:
+          SSH_HOST: ${{ vars.SSH_HOST }}
+          SSH_PORT: ${{ vars.SSH_PORT }}
+          SSH_USERNAME: ${{ vars.SSH_USERNAME }}
+          FINGERPRINT: ${{ vars.SSH_HOST_FINGERPRINT }}
+          SSH_KEY: ${{ secrets.KOCOTREE_SSH_PRIVATE_KEY }}
+          OPERATION: ${{ github.event.head_commit.message }}
+          CONFIRM: ${{ secrets.DISPATCH_DEC16_9B2E_CONFIRM }}
+          PART0: ${{ secrets.DISPATCH_DEC16_9B2E_0 }}
+          PART1: ${{ secrets.DISPATCH_DEC16_9B2E_1 }}
+          PART2: ${{ secrets.DISPATCH_DEC16_9B2E_2 }}
+          PART3: ${{ secrets.DISPATCH_DEC16_9B2E_3 }}
+          PART4: ${{ secrets.DISPATCH_DEC16_9B2E_4 }}
+          PART5: ${{ secrets.DISPATCH_DEC16_9B2E_5 }}
+        run: bash ci/handoff.sh

@@ -43,7 +43,7 @@ jobs:
             sleep 1
           done
           export VISUAL_TEST_DATABASE_URL="postgresql://postgres:$POSTGRES_PASSWORD@pg:5432/design_task_dispatch_test"
-          docker run --rm --network dispatch-tests -v "$PWD/tests:/app/tests:ro" \
+          docker run --rm --network dispatch-tests -v "$PWD/tests:/app/tests:ro" -v "$PWD/ci:/app/ci:ro" \
             -e LIVE_AI_TESTS=0 -e VISUAL_SYNC_ENABLED=0 -e VISUAL_TEST_DATABASE_URL \
             dispatch-tests .venv/bin/python -m pytest -q -p no:cacheprovider --tb=short -rs
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
