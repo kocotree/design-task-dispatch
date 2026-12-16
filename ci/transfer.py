@@ -107,7 +107,10 @@ def main(action):
             require(db.execute("SELECT cursor FROM progress WHERE chat=%s", (chat,)).fetchone()[0]
                     > tables["progress"][0][1])
             require(not db.execute("SELECT 1 FROM read_retries LIMIT 1").fetchone())
-            print("Live cursor advanced and sync caught up")
+            for key, raw_value in data["files"].items():
+                if key.startswith("notifications/") and key.endswith(".json"):
+                    require((root / key).read_bytes() == base64.b64decode(raw_value))
+            print("Live cursor advanced, history sync caught up and original receipts intact")
             return
         require(os.environ["DESIGN_DISPATCH_MODE"] == "standby" and os.environ["VISUAL_SYNC_ENABLED"] == "0")
         if action == "stage":

@@ -69,6 +69,32 @@ with httpx.Client(base_url="http://127.0.0.1:8000", trust_env=False) as client:
         assert client.post(path, json={}, headers={"X-Webhook-Token":os.environ["WEBHOOK_TOKEN"]}).status_code==400
 print("Live service, auth and invalid-input rejection verified")
 PY
+if [[ "$2" == verify ]]; then
+    test "$(compose ps -q web | wc -l)" = 1
+    compose exec -T web .venv/bin/python - <<'PYVERIFY'
+import sys, os
+from pathlib import Path
+from app.visual_state import postgres, check_progress
+try:
+    with postgres() as db, db.transaction():
+        assert db.info.port == 6432
+        assert db.execute("SELECT current_user").fetchone() == ("design_task_dispatch_app",)
+        check_progress(db, os.environ["VISUAL_SYNC_CHAT_ID"])
+        assert not db.execute("SELECT 1 FROM read_retries LIMIT 1").fetchone()
+        assert not db.execute("SELECT 1 FROM jobs WHERE sent=0 AND retry_at IS NULL LIMIT 1").fetchone()
+    cache=Path("/app/cache")
+    assert not list(cache.glob("*.sqlite3*"))
+    assert (cache/"rules.json").is_file() and (cache/"rotation.json").is_file()
+    assert os.access(cache, os.W_OK)
+    print("Single healthy live web service, correct runtime role, no exhausted jobs or read retries")
+except Exception as error:
+    sys.exit(f"Live database check failed ({type(error).__name__})")
+PYVERIFY
+    if docker logs --tail 400 "$web" 2>&1 | grep -E 'Traceback|视觉群长连接中断|视觉群处理线程异常|视觉群.*补读失败|Worker failed to boot' >/dev/null; then
+        echo "Check live service logs before proceeding"
+        exit 1
+    fi
+fi
 for i in {1..12}; do
     if docker logs --tail 300 "$web" 2>&1 | grep -F '视觉群长连接已就绪' >/dev/null; then
         echo 'Visual listener connected'

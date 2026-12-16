@@ -14,6 +14,7 @@ unset PART0 PART1 PART2 PART3 PART4 PART5 CONFIRM
 echo "::add-mask::$SSH_HOST"
 ssh-keyscan -T 15 -p "$SSH_PORT" "$SSH_HOST" > "$work/scan" 2>/dev/null
 while read -r line; do
+    [[ -n "$line" && "$line" != \#* ]] || continue
     if [[ $(ssh-keygen -lf - <<< "$line" | awk '{print $2}') == "$FINGERPRINT" ]]; then
         printf '%s\n' "$line" > "$work/known"
         break
@@ -65,4 +66,9 @@ else
         [[ "$code" == 401 ]]
     done
     echo "Production HTTPS and both authentication checks passed"
+    if [[ "$phase" == verify ]]; then
+        probe -f "https://$host/health" -D "$work/headers" | jq -e '.=={"status":"ok"}' >/dev/null
+        grep -iq '^x-dispatch-route: relay' "$work/headers"
+        echo "The DNS endpoint is forwarding to the verified service"
+    fi
 fi
