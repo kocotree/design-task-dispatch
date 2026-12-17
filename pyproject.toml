@@ -11,6 +11,7 @@ dependencies = [
     "lark-oapi>=1.6,<2",
     "openpyxl>=3.1,<4",
     "pillow>=11,<13",
+    "psycopg[binary]>=3.3,<4",
     "pypdfium2>=4,<6",
     "python-dotenv>=1.1,<2",
     "xlrd>=2,<3",

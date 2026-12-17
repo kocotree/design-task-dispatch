@@ -1,0 +1,102 @@
+name: Platform release
+on:
+  push:
+    branches: [main, platform/live]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      verify_only:
+        description: Check candidate on the platform without switching versions
+        type: boolean
+        default: false
+
+concurrency:
+  group: design-dispatch-platform
+  cancel-in-progress: false
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: >-
+      github.repository == 'kocotree/design-task-dispatch' &&
+      (github.event_name == 'push' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    env:
+      TAG: ghcr.io/kocotree/design-task-dispatch:build-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check release source and failure handling
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          fi
+          bash ci/test-release.sh
+      - name: Build and test without business credentials
+        run: |
+          set -euo pipefail
+          docker build --provenance=false -t "$TAG" .
+          docker build -t dispatch-tests - <<EOF
+          FROM $TAG
+          USER root
+          RUN uv sync --frozen --no-install-project
+          USER app
+          EOF
+          docker network create --internal dispatch-tests
+          export POSTGRES_PASSWORD=$(openssl rand -hex 24)
+          docker run -d --network dispatch-tests --name pg -e POSTGRES_PASSWORD -e POSTGRES_DB=design_task_dispatch_test postgres:18-bookworm
+          for i in {1..30}; do
+            if docker exec pg pg_isready -h 127.0.0.1 -U postgres -d design_task_dispatch_test; then break; fi
+            sleep 1
+          done
+          export VISUAL_TEST_DATABASE_URL="postgresql://postgres:$POSTGRES_PASSWORD@pg:5432/design_task_dispatch_test"
+          docker run --rm --network dispatch-tests -v "$PWD/tests:/app/tests:ro" -v "$PWD/ci:/app/ci:ro" \
+            -e LIVE_AI_TESTS=0 -e VISUAL_SYNC_ENABLED=0 -e VISUAL_TEST_DATABASE_URL \
+            dispatch-tests .venv/bin/python -m pytest -q -p no:cacheprovider --tb=short -rs
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish only the isolated tag
+        id: push
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if result=$(docker push "$TAG"); then break; fi
+            if [[ "$attempt" == 3 ]]; then exit 1; fi
+            sleep 8
+          done
+          digest=$(sed -nE 's/.*digest: (sha256:[0-9a-f]{64}).*/\1/p' <<< "$result" | tail -1)
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "Image digest $digest" >> "$GITHUB_STEP_SUMMARY"
+
+  platform:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify or deploy the tested image
+        env:
+          SSH_HOST: ${{ vars.SSH_HOST }}
+          SSH_PORT: ${{ vars.SSH_PORT }}
+          SSH_USERNAME: ${{ vars.SSH_USERNAME }}
+          FINGERPRINT: ${{ vars.SSH_HOST_FINGERPRINT }}
+          SSH_KEY: ${{ secrets.KOCOTREE_SSH_PRIVATE_KEY }}
+          MODE: ${{ (github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && !inputs.verify_only)) && 'deploy' || 'check' }}
+          DIGEST: ${{ needs.build.outputs.digest }}
+        run: bash ci/platform.sh

@@ -11,6 +11,12 @@ from unittest.mock import AsyncMock, Mock
 from app.visual_sync import VisualSync, message_text
 
 
+@pytest.fixture(autouse=True)
+def legacy_store(monkeypatch):
+    """历史 SQLite 用例不读取宿主机的数据库配置。"""
+    monkeypatch.setenv("VISUAL_SYNC_STORE", "sqlite")
+
+
 def message(worker, who, text):
     """构造带有真实接口结构的消息。"""
     return {"sender": {"sender_type": "user", "id": "designer"}, "msg_type": "text",

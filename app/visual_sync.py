@@ -10,6 +10,7 @@ import threading
 import time
 import uuid
 from collections import Counter
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import datetime
 import unicodedata
@@ -21,6 +22,7 @@ from app.feishu import FeishuClient
 from app.notifications import alert_open_id, escape_text, send_error
 from app.recommendation import product_owner
 from app.rules import plain
+from app.visual_state import check_progress, postgres, uses_postgres
 
 logger = logging.getLogger(__name__)
 ZONE = ZoneInfo("Asia/Shanghai")
@@ -38,12 +40,19 @@ def retry_result(attempt):
     return f"{RETRY_DELAYS[attempt - 1]} 秒后重试" if attempt < MAX_ATTEMPTS else "停止自动重试"
 
 
+def query(db, sql, args):
+    """两种后端共用参数化 SQL。这里的问号只表示绑定参数。"""
+    if not isinstance(db, sqlite3.Connection):
+        sql = sql.replace("?", "%s")
+    return db.execute(sql, args)
+
+
 def claim_attempt(db, key, previous, *, registering):
     """预占一次尝试。参数 db：状态库；key：任务标识；previous：该环节已有次数；registering：是否正在登记。返回值：是否取得执行权。"""
     column = "register_attempts" if registering else "notify_attempts"
     phase = "record IS NULL" if registering else "record IS NOT NULL"
     # 提前落盘，使进程在等待外部回执时退出也会保留重试间隔和上限。
-    updated = db.execute(f"UPDATE jobs SET {column}={column}+1, retry_at=? WHERE id=? AND {phase} "
+    updated = query(db, f"UPDATE jobs SET {column}={column}+1, retry_at=? WHERE id=? AND {phase} "
                          f"AND sent=0 AND {column}=? AND retry_at<=?",
                          (retry_at(previous + 1), key, previous, time.time())).rowcount
     db.commit()
@@ -301,17 +310,40 @@ class VisualSync:
             rows.append((owner, {cfg["fields"][k]: v for k, v in values.items()}))
         return rows
 
-    def queue_message(self, db, message):
-        """功能说明：按款式去重并确定承接人，与读取进度一并提交。参数 db：同步状态库；message：群消息。返回值：本次新增任务的完整字段列表。"""
+    @staticmethod
+    def next_owner(pool, previous):
+        if previous in pool:
+            return pool[(pool.index(previous) + 1) % len(pool)]
+        return pool[0]
+
+    def preview(self, message, seen, rotation):
+        """只在本次预览内去重和轮换，不访问任何状态库。"""
         fields = self.config["fields"]
         rows = []
         for owner, row in self.plan(message):
+            source = (message["message_id"], row[fields["code"]], row[fields["name"]])
+            if source in seen:
+                continue
+            seen.add(source)
+            pool = self.owner_routes.get(owner, [owner])
+            rotation[owner] = self.next_owner(pool, rotation.get(owner))
+            row[fields["owner"]] = [{"id": self.members[rotation[owner]]}]
+            rows.append(row)
+        return rows
+
+    def queue_message(self, db, message, plan=None):
+        """功能说明：按款式去重并确定承接人，与读取进度一并提交。参数 db：同步状态库；message：群消息。返回值：本次新增任务的完整字段列表。"""
+        fields = self.config["fields"]
+        rows = []
+        if plan is None:
+            plan = self.plan(message)
+        for owner, row in plan:
             source = json.dumps([message["message_id"], row[fields["code"]], row[fields["name"]]])
             pool = self.owner_routes.get(owner, [owner])
             # 先取得该款的唯一登记位置。重复事件和并行读取都不会多占轮次。
-            slot = db.execute(
+            slot = query(db,
                 "INSERT INTO jobs (id, source, notification_body) VALUES (?,?,?) "
-                "ON CONFLICT(source) DO NOTHING RETURNING rowid",
+                "ON CONFLICT(source) DO NOTHING RETURNING id",
                 (str(uuid.uuid4()), source, message_text(message, include_mentions=False)),
             ).fetchone()
             if slot is None:
@@ -320,13 +352,12 @@ class VisualSync:
                 continue
             assignee = pool[0]
             if len(pool) > 1:
-                previous = db.execute("SELECT last_member FROM owner_rotation WHERE owner=?", (owner,)).fetchone()
-                if previous and previous[0] in pool:
-                    assignee = pool[(pool.index(previous[0]) + 1) % len(pool)]
-                db.execute("INSERT INTO owner_rotation(owner, last_member) VALUES (?,?) "
+                previous = query(db, "SELECT last_member FROM owner_rotation WHERE owner=?", (owner,)).fetchone()
+                assignee = self.next_owner(pool, previous[0] if previous else None)
+                query(db, "INSERT INTO owner_rotation(owner, last_member) VALUES (?,?) "
                            "ON CONFLICT(owner) DO UPDATE SET last_member=excluded.last_member", (owner, assignee))
             row[fields["owner"]] = [{"id": self.members[assignee]}]
-            db.execute("UPDATE jobs SET payload=? WHERE rowid=?", (json.dumps(row, ensure_ascii=False), slot[0]))
+            query(db, "UPDATE jobs SET payload=? WHERE id=?", (json.dumps(row, ensure_ascii=False), slot[0]))
             if owner != assignee:
                 logger.info("视觉需求承接 款号=%s 原认领人=%s 负责人=%s", row[fields["code"]], owner, assignee)
             rows.append(row)
@@ -386,17 +417,18 @@ class VisualSync:
 
     def register_images(self, db, message):
         """保存待同步图片。参数 db：同步状态库；message：命中需求的群消息。返回值：无，随需求一起提交。"""
-        db.executemany("INSERT OR IGNORE INTO message_images (message, image, position) VALUES (?,?,?)",
-                       [(message["message_id"], key, index) for index, key in enumerate(message_image_keys(message))])
+        for index, key in enumerate(message_image_keys(message)):
+            query(db, "INSERT INTO message_images (message, image, position) VALUES (?,?,?) "
+                       "ON CONFLICT(message,image) DO NOTHING", (message["message_id"], key, index))
 
     def attach_images(self, db, message_id, row):
         """填充待登记记录的附件。参数 db：同步状态库；message_id：原消息 ID；row：待填写的记录字段。返回值：无。"""
         attachments = []
-        for image, token in db.execute("SELECT image, token FROM message_images WHERE message=? ORDER BY position",
+        for image, token in query(db, "SELECT image, token FROM message_images WHERE message=? ORDER BY position",
                                        (message_id,)).fetchall():
             if not token:
                 token = self.client.upload_message_image(message_id, image)
-                db.execute("UPDATE message_images SET token=? WHERE message=? AND image=?", (token, message_id, image))
+                query(db, "UPDATE message_images SET token=? WHERE message=? AND image=?", (token, message_id, image))
                 db.commit()
                 logger.info("视觉群图片已上传 message=%s image=%s", message_id, image)
             attachments.append({"file_token": token})
@@ -404,9 +436,9 @@ class VisualSync:
             row[self.config["fields"]["attachments"]] = attachments
 
     def deliver(self, db):
-        """功能说明：登记待处理款并通知负责人。参数 db：本地同步状态库。返回值：无，逐步保存记录及提醒结果。"""
+        """功能说明：登记待处理款并通知负责人。参数 db：同步状态库。返回值：无，逐步保存记录及提醒结果。"""
         fields = self.config["fields"]
-        due = db.execute(
+        due = query(db,
             "SELECT id, payload, record, source, notification_body, register_attempts, notify_attempts "
             "FROM jobs WHERE sent=0 AND retry_at<=?", (time.time(),),
         ).fetchall()
@@ -419,10 +451,10 @@ class VisualSync:
                     row = json.loads(payload)
                     self.attach_images(db, json.loads(source)[0], row)
                     record = self.client.create_visual_record(self.config["table"], row, key)
-                    db.execute("UPDATE jobs SET record=?, retry_at=0 WHERE id=?", (record, key))
+                    query(db, "UPDATE jobs SET record=?, retry_at=0 WHERE id=?", (record, key))
                     db.commit()
                 except Exception as exc:
-                    db.execute("UPDATE jobs SET retry_at=? WHERE id=?", (retry_at(attempt), key))
+                    query(db, "UPDATE jobs SET retry_at=? WHERE id=?", (retry_at(attempt), key))
                     db.commit()
                     logger.exception("[优化] 登记失败 第 %s/%s 次，%s id=%s", attempt, MAX_ATTEMPTS, retry_result(attempt), key)
                     send_error("", "视觉需求登记", exc, self.client, f"视觉需求 {key}", visual=True,
@@ -448,16 +480,16 @@ class VisualSync:
                     source_id = json.loads(source)[0]
                     original = self.client.material_get(f"/im/v1/messages/{source_id}", retry_transient=False)["items"][0]
                     notification_body = message_text(original, include_mentions=False)
-                    db.execute("UPDATE jobs SET notification_body=? WHERE id=?", (notification_body, key))
+                    query(db, "UPDATE jobs SET notification_body=? WHERE id=?", (notification_body, key))
                     db.commit()
                 recipient = alert_open_id(owner_id, self.client, self.bot)
                 card = self.reminder_card(row, record, recipient, notification_body)
                 message_id = self.bot.send_card(recipient, card, key, retry_transient=False)
-                db.execute("UPDATE jobs SET sent=1 WHERE id=?", (key,))
+                query(db, "UPDATE jobs SET sent=1 WHERE id=?", (key,))
                 db.commit()
                 logger.info("[优化] 已发送 商品=%s 接收人=%s record=%s message=%s", product, owner, record, message_id)
             except Exception as exc:
-                db.execute("UPDATE jobs SET retry_at=? WHERE id=?", (retry_at(attempt), key))
+                query(db, "UPDATE jobs SET retry_at=? WHERE id=?", (retry_at(attempt), key))
                 db.commit()
                 logger.exception("[优化] 发送失败 商品=%s 接收人=%s 第 %s/%s 次，%s record=%s",
                                  product, owner, attempt, MAX_ATTEMPTS, retry_result(attempt), record)
@@ -490,43 +522,67 @@ class VisualSync:
                            (RETRY_DELAYS[1] - 30,))
             db.execute("RELEASE migrate_retry_at")
 
-    def poll(self, stop, started, wake):
-        """功能说明：按连接和消息事件补读群历史，独立处理待重试任务。参数 stop：退出信号；started：首次启用的起始毫秒；wake：连接就绪或目标群新消息信号。返回值：无。"""
+    @contextmanager
+    def open_store(self, started):
+        if uses_postgres():
+            with postgres() as db:
+                check_progress(db, self.chat_id)
+                yield db
+            return
+
         path = self.client.settings.rules_cache_path.parent / "visual_sync.sqlite3"
         path.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(path) as db:
+        with closing(sqlite3.connect(path)) as db:
             self.prepare_jobs(db)
             db.execute("CREATE TABLE IF NOT EXISTS progress (chat TEXT PRIMARY KEY, cursor INTEGER)")
-            chat = self.chat_id
-            db.execute("INSERT OR IGNORE INTO progress VALUES (?,?)", (chat, started))
+            db.execute("INSERT OR IGNORE INTO progress VALUES (?,?)", (self.chat_id, started))
             db.commit()
             db.execute("CREATE TABLE IF NOT EXISTS read_retries (chat TEXT PRIMARY KEY, attempts INTEGER, retry_at REAL)")
+            yield db
+
+    def poll(self, stop, started, wake):
+        """按连接和消息事件补读群历史，独立处理待重试任务。"""
+        chat = self.chat_id
+        with self.open_store(started) as db:
             read_pending = False
             while not stop.is_set():
-                retry = db.execute("SELECT attempts, retry_at FROM read_retries WHERE chat=?", (chat,)).fetchone()
+                retry = query(db, "SELECT attempts, retry_at FROM read_retries WHERE chat=?", (chat,)).fetchone()
                 # 活跃重试按保存的时间执行；次数用尽后，只响应下一轮外部事件。
                 if retry and retry[1] is not None:
                     read_pending = time.time() >= retry[1]
                 if read_pending:
-                    start = db.execute("SELECT cursor FROM progress WHERE chat=?", (chat,)).fetchone()[0]
+                    start = query(db, "SELECT cursor FROM progress WHERE chat=?", (chat,)).fetchone()[0]
                     end = int(time.time() * 1000) - 3000
                     if end > start:
                         attempt = retry[0] + 1 if retry and retry[1] is not None else 1
-                        db.execute("INSERT OR REPLACE INTO read_retries VALUES (?,?,?)", (chat, attempt, retry_at(attempt)))
+                        query(db, "INSERT INTO read_retries (chat,attempts,retry_at) VALUES (?,?,?) "
+                                   "ON CONFLICT(chat) DO UPDATE SET attempts=excluded.attempts, retry_at=excluded.retry_at",
+                                   (chat, attempt, retry_at(attempt)))
                         db.commit()
                         try:
                             self.catalog = None
-                            for message in self.messages(start, end):
-                                rows = self.queue_message(db, message)
-                                logger.info("视觉群消息 %s 新增 %d 款", message["message_id"], len(rows))
-                            db.execute("UPDATE progress SET cursor=? WHERE chat=?", (end, chat))
-                            db.execute("DELETE FROM read_retries WHERE chat=?", (chat,))
-                            db.commit()
+                            # 先完成飞书分页与归属查询，避免网络等待期间占用事务池。
+                            batch = []
+                            for msg in self.messages(start, end):
+                                plan = self.plan(msg)
+                                if plan:
+                                    batch.append((msg, plan))
+                                else:
+                                    logger.info("视觉群消息 %s 新增 0 款", msg["message_id"])
+                            with db if isinstance(db, sqlite3.Connection) else db.transaction():
+                                for message, plan in batch:
+                                    rows = self.queue_message(db, message, plan)
+                                    logger.info("视觉群消息 %s 新增 %d 款", message["message_id"], len(rows))
+                                updated = query(db, "UPDATE progress SET cursor=? WHERE chat=? AND cursor=?",
+                                                     (end, chat, start))
+                                if not updated.rowcount:
+                                    raise RuntimeError("视觉群进度已变化，撤销本次补读")
+                                query(db, "DELETE FROM read_retries WHERE chat=?", (chat,))
                             if retry:
                                 logger.info("[优化] 群消息补读已恢复")
                         except Exception as exc:
                             db.rollback()
-                            db.execute("UPDATE read_retries SET retry_at=? WHERE chat=?", (retry_at(attempt), chat))
+                            query(db, "UPDATE read_retries SET retry_at=? WHERE chat=?", (retry_at(attempt), chat))
                             db.commit()
                             if attempt == 1:
                                 logger.exception("[优化] 群消息读取失败，%s", retry_result(attempt))
@@ -535,9 +591,9 @@ class VisualSync:
                             elif attempt == MAX_ATTEMPTS:
                                 logger.exception("[优化] 群消息读取第 %s 次失败，停止本轮自动补读", attempt)
                 self.deliver(db)
-                deadline, = db.execute(
+                deadline, = query(db,
                     "SELECT MIN(retry_at) FROM (SELECT retry_at FROM jobs WHERE sent=0 "
-                    "UNION ALL SELECT retry_at FROM read_retries WHERE chat=?)", (chat,),
+                    "UNION ALL SELECT retry_at FROM read_retries WHERE chat=?) AS pending", (chat,),
                 ).fetchone()
                 wait = max(0, deadline - time.time()) if deadline is not None else None
                 read_pending = wake.wait(wait)
@@ -550,6 +606,10 @@ class VisualSync:
 def start_visual_sync(settings):
     """功能说明：启动共享群事件监听和历史补读。参数 settings：运行配置。返回值：停止信号的回调。"""
     worker = VisualSync(FeishuClient(settings))
+    if uses_postgres():
+        # 连接飞书前验证迁入的状态，严禁用部署时间代替旧进度。
+        with postgres() as db:
+            check_progress(db, worker.chat_id)
     context = multiprocessing.get_context("spawn")
     wake = context.Event()
     stop = context.Event()
@@ -598,17 +658,16 @@ def main():
     counts = Counter()
     names = {v: k for k, v in worker.members.items()}
     fields = worker.config["fields"]
-    with sqlite3.connect(":memory:") as preview:
-        worker.prepare_jobs(preview)
-        for message in reversed(list(worker.messages(limit=args.preview))):
-            rows = worker.queue_message(preview, message)
-            counts["读取"] += 1
-            counts["拟入表消息" if rows else "跳过消息"] += 1
-            for row in rows:
-                kind = row.get(fields["kind"], "类型留空")
-                counts[kind] += 1
-                logger.info("预览 %s %s %s %s → %s", message["message_id"], kind, row[fields["code"]],
-                            row[fields["name"]], names[row[fields["owner"]][0]["id"]])
+    seen, rotation = set(), {}
+    for message in reversed(list(worker.messages(limit=args.preview))):
+        rows = worker.preview(message, seen, rotation)
+        counts["读取"] += 1
+        counts["拟入表消息" if rows else "跳过消息"] += 1
+        for row in rows:
+            kind = row.get(fields["kind"], "类型留空")
+            counts[kind] += 1
+            logger.info("预览 %s %s %s %s → %s", message["message_id"], kind, row[fields["code"]],
+                        row[fields["name"]], names[row[fields["owner"]][0]["id"]])
     logger.info("只读回放完成 %s", dict(counts))
 
 

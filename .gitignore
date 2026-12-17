@@ -19,3 +19,8 @@ wheels/
 .cache/
 
 logs/
+
+# 新平台运行状态、离线交接文件
+/cache/
+/transfer/
+*.sqlite3*

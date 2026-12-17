@@ -56,17 +56,23 @@ def configure_logging():
     formatter = TaskFormatter("%(asctime)s %(levelname)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
     for handler in root.handlers:
         handler.setFormatter(formatter)
+    access = logging.getLogger("gunicorn.access")
+    if not any(isinstance(item, AccessErrorsOnly) for item in access.filters):
+        access.addFilter(AccessErrorsOnly())
+    stdout_only = os.getenv("LOG_STDOUT_ONLY") == "1"
     directory = Path(os.getenv("LOG_DIR", "logs")).resolve()
-    directory.mkdir(parents=True, exist_ok=True, mode=0o750)
     target = directory / "app.log"
     file_handler = next((h for h in root.handlers if getattr(h, "_task_log_file", False)
-                         and h.baseFilename == str(target)), None)
+                         and not stdout_only and h.baseFilename == str(target)), None)
     for handler in list(root.handlers):
         if getattr(handler, "_task_log_file", False) and handler is not file_handler:
             root.removeHandler(handler)
             for name in ("gunicorn.access", "gunicorn.error"):
                 logging.getLogger(name).removeHandler(handler)
             handler.close()
+    if stdout_only:
+        return
+    directory.mkdir(parents=True, exist_ok=True, mode=0o750)
     if file_handler is None:
         file_handler = TaskFileHandler(target, maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8")
         file_handler._task_log_file = True
@@ -78,6 +84,3 @@ def configure_logging():
         gunicorn_logger = logging.getLogger(name)
         if not gunicorn_logger.propagate and file_handler not in gunicorn_logger.handlers:
             gunicorn_logger.addHandler(file_handler)
-    access = logging.getLogger("gunicorn.access")
-    if not any(isinstance(item, AccessErrorsOnly) for item in access.filters):
-        access.addFilter(AccessErrorsOnly())

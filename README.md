@@ -87,42 +87,33 @@ X-Webhook-Token: <.env 中的 WEBHOOK_TOKEN>
 
 ## 部署
 
-GitHub Actions 在推送 `v*` 标签或手动触发时构建镜像并部署，工作流见 [.github/workflows/cd.yml](.github/workflows/cd.yml)。仓库变量配置 `DEPLOY_DIR`，Secrets 配置 `SSH_HOST`、`SSH_PORT`、`SSH_USER`、`SSH_PRIVATE_KEY`、`SSH_PRIVATE_KEY_PASSPHRASE`。
+生产使用 [Platform release](.github/workflows/platform.yml) 和 [compose.platform.yaml](compose.platform.yaml)。推送到 `main` 或 `platform/live` 会构建、测试并在新机检查候选镜像，运行中的服务保持原版本。发布时推送指向主分支历史提交的 `v*` 标签，或在 `main` 手动触发工作流，取消勾选 `verify_only`。近期有任务日志时发布会中止，待空闲后重试。启动或健康检查失败时脚本会尝试恢复上一版本，需核对恢复结果。
 
-服务器准备 `.env`、`config/`、`prompts/` 和 Traefik 外部网络 `traefik-network`。容器只读挂载配置和提示词，`logs/` 映射到宿主机，`rules-cache` 卷保存规则、轮换、材料范围和通知记录。自动部署保留已有外置配置，变更文件需单独同步。
-
-```bash
-docker compose pull design-task-dispatch
-docker compose up -d design-task-dispatch
-curl -fsS https://design-dispatch.kktree.cn/health
-```
+仓库变量使用 `SSH_HOST`、`SSH_USERNAME`、`SSH_PORT`、`SSH_HOST_FINGERPRINT`，密钥使用 `KOCOTREE_SSH_PRIVATE_KEY`。平台在 `/opt/apps/design-dispatch` 提供 `.env.platform` 和外部网络 `traefik`。业务配置使用 `.env`、只读挂载的 `config/` 和 `prompts/`。轮换、规则、材料范围和通知记录使用宿主机 `cache/`。发布仅更新镜像摘要，配置变更需另行核对并同步。工作流校验服务器上的 Compose 文件与仓库一致。数据库结构变更需单独评估、备份和迁移。
 
 ## 日常维护
 
-```bash
-# 容器日志与宿主机日志
-docker compose logs -f design-task-dispatch
-tail -f logs/app.log
+在平台应用目录执行以下命令，补跑前先核对飞书记录和通知状态。
 
-# 重新提交识别任务；已有人工安排时保留原结果
-docker compose exec design-task-dispatch /app/.venv/bin/python -m app.cli retry recXXXXXXXX
+```bash
+docker compose -f compose.platform.yaml --profile live ps
+docker compose -f compose.platform.yaml --profile live logs --tail 100 -f web
+curl -fsS https://design-dispatch.kktree.cn/health
+
+# 重新提交识别任务，已有人工安排时保留原结果
+docker compose -f compose.platform.yaml --profile live exec web .venv/bin/python -m app.cli retry recXXXXXXXX
 
 # 仅补发尚未成功的新增通知
-docker compose exec design-task-dispatch /app/.venv/bin/python -m app.cli notify recXXXXXXXX
-
-# 清除规则快照，下一条需求重新读取规则表
-docker compose exec design-task-dispatch rm -f /app/cache/rules.json
+docker compose -f compose.platform.yaml --profile live exec web .venv/bin/python -m app.cli notify recXXXXXXXX
 ```
 
-规则在每天首条需求时刷新，当天复用；刷新失败使用最后可用快照，无可用快照时报告失败。通知缓存用于防止重复发送，保留 `notifications/`；未知发送结果超过一小时需人工核对。
-
-日志写入 `logs/app.log`，10 MiB 轮转、保留 5 份；任务正常输出摘要，异常保留阶段及堆栈。容器 UID/GID 为 `10001:10001`，日志目录 `2750`、文件 `0640`，属组为部署用户主组，CD 自动设置权限。
+规则在每天首条需求时刷新，当天复用。刷新失败使用最后可用快照，无可用快照时报告失败。保留 `cache/notifications/` 防止重复发送，未知发送结果超过一小时需人工核对。平台日志写入标准输出。
 
 服务保持单实例、单进程，后台按顺序处理。内存队列最多 100 条，处理中及成功后五分钟内去重；失败可重新投递，重启后未完成任务需补跑。飞书和模型的瞬时故障最多尝试三次。`GET /health` 检查 HTTP 服务存活。
 
 ## 视觉共享群同步
 
-在 `.env` 中将 `VISUAL_SYNC_CHAT_ID` 设为目标群的飞书群 ID（`oc_` 开头）。服务以数据应用身份通过飞书服务端 SDK 长连接订阅「接收消息 v2.0」（`im.message.receive_v1`）。启动连接成功、断线重连成功或收到目标群人员新消息时，约 3 秒后按已保存游标补读，按消息和款式去重。已读、添加表情和撤回表情事件静默处理。群里空闲时等待事件。群消息补读、优化表登记、负责人提醒分别计数。每个环节首次失败后依次等待 30 秒、1 分钟、2 分钟、4 分钟，最多重试 4 次（含首次共 5 次），次数和下次执行时间跨重启保留。补读连续失败 5 次后保留游标，等下次目标群新消息或连接成功时再从该位置补读。首次读取故障告警，恢复后记录一次。首次设置 `VISUAL_SYNC_ENABLED=1` 启动时记录起点，此后重启从已保存的进度继续。提及人员、需求表及字段映射见 `config/visual_sync.json`；服务器挂载的 config 目录需包含此文件。数据包来源及成员映射沿用人员推荐配置。同步进度、已登记的记录及提醒结果保存在规则缓存目录下的 `visual_sync.sqlite3`。
+在 `.env` 中将 `VISUAL_SYNC_CHAT_ID` 设为目标群的飞书群 ID（`oc_` 开头）。服务以数据应用身份通过飞书服务端 SDK 长连接订阅「接收消息 v2.0」（`im.message.receive_v1`）。启动连接成功、断线重连成功或收到目标群人员新消息时，约 3 秒后按已保存游标补读，按消息和款式去重。已读、添加表情和撤回表情事件静默处理。群里空闲时等待事件。群消息补读、优化表登记、负责人提醒分别计数。每个环节首次失败后依次等待 30 秒、1 分钟、2 分钟、4 分钟，最多重试 4 次（含首次共 5 次），次数和下次执行时间跨重启保留。补读连续失败 5 次后保留游标，等下次目标群新消息或连接成功时再从该位置补读。首次读取故障告警，恢复后记录一次。首次设置 `VISUAL_SYNC_ENABLED=1` 启动时记录起点，此后重启从已保存的进度继续。提及人员、需求表及字段映射见 `config/visual_sync.json`；服务器挂载的 config 目录需包含此文件。数据包来源及成员映射沿用人员推荐配置。生产环境将同步进度、登记结果及提醒状态保存在 PostgreSQL。本地未配置数据库时使用规则缓存目录下的 `visual_sync.sqlite3`。
 
 1. **筛选消息。** 对群成员发送的文字和图文消息，凡是 @蛋糕（含同时 @蛋糕、@荞麦）都进入款式匹配。仅 @荞麦时，正文须能识别为上新或优化。
 2. **确认款式和负责人。** 按完整货号、品名及版本查数据包负责人。原认领人为青提时，按塔可、饭团、蛋糕、软糖的顺序循环承接；原认领人为花菜时，由软糖承接。写表和通知均使用实际承接人。每条新登记的青提任务占一个轮次。独立款分别登记，共用一个数据包的组合款合并登记；一条消息涉及多款时，只登记能明确匹配负责人的款。
