@@ -71,7 +71,8 @@ def test_preview_mentions_variants_and_partial_match():
     "X:\\视觉部\\详情页\\去抗菌文案版本\n10A抗菌文案去掉已经修改完，各个平台可以替换了 @_user_1",
     "Y:\\设计组\\批量目录  详情页已修改，请各平台同步 @_user_1",
     "主图已替换，详见 smb://files/设计/本批 @_user_1",
-], ids=["batch", "details", "inline", "smb"])
+    "Y:\\设计组\\ABC1111帽子\\加赠品\nY:\\设计组\\ABC2222围巾\\加赠品\n两款主图加了赠品信息 @_user_1",
+], ids=["batch", "details", "inline", "smb", "gift-added"])
 def test_directory_change_without_codes_is_registered_for_review(text):
     worker = worker_with_catalog()
     msg = message(worker, worker.config["conditional_mention"], text)
