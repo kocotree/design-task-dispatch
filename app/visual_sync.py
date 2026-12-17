@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo
 
 from app.config import ROOT, Settings
 from app.feishu import FeishuClient
-from app.notifications import alert_open_id, escape_text, send_error
+from app.notifications import alert_open_id, deliver as deliver_notice, escape_text, load_notifications, send_error
 from app.recommendation import product_owner
 from app.rules import plain
 from app.visual_state import check_progress, postgres, uses_postgres
@@ -174,6 +174,18 @@ def demand_type(text, config):
     return ""
 
 
+def directory_change(text, config):
+    """只认路径外的修改说明，避免把文件夹名中的「修改」当成通知。"""
+    # 支持路径后同一行的「详情页已修改」等说明，普通目录名可含空格。
+    path = (r"(?im)(?<![a-z0-9])(?:[a-z]:[\\/]|\\\\|smb://)\S[^\n]*?"
+            r"(?=$|[ \t]+(?:主图|详情页?|图片|文案|数据包)?已(?:经)?(?:" + config["change_pattern"] + "))")
+    description, paths = re.subn(path, "", text)
+    if not paths or demand_type(description, config) != "优化":
+        return False
+    negative = r"(?:不用|无需|不需要|不要|先别|暂不|取消|不必).{0,8}(?:" + config["change_pattern"] + ")"
+    return not re.search(r"[?？吗]|是否|么\s*$|" + negative, description)
+
+
 def products(text, config):
     """功能说明：按商品段落提取独立款及组合。参数 text：消息正文；config：匹配规则。返回值：货号、品名及需求类型序列。"""
     sections = []
@@ -292,23 +304,35 @@ class VisualSync:
         body = message_text(message)
         date = datetime.fromtimestamp(int(message["create_time"]) / 1000, ZONE)
         date = date.replace(hour=0, minute=0, second=0, microsecond=0)
-        rows = []
         link = message_link(message)
-        for codes, name, kind in products(message_text(message, include_mentions=False), cfg):
+        common = dict(body=body, platform=cfg["platform"], sender=[{"id": sender["id"]}],
+                      date=int(date.timestamp() * 1000))
+        if link:
+            common["source_link"] = {"text": "查看原消息", "link": link}
+        text = message_text(message, include_mentions=False)
+        items = list(products(text, cfg))
+        if not items and directory_change(text, cfg):
+            # 批量通知先保留原文。品名留空，避免把待确认的消息计为一个具体款式。
+            common.update(kind="优化", body="【待确认】请按目录核对款式和负责人\n" + body)
+            return [(None, {cfg["fields"][k]: v for k, v in common.items()})]
+
+        rows = []
+        for codes, name, kind in items:
             if not kind and cfg["always_mention"] not in mentions:
                 continue
             name, owner = self.resolve(codes, name)
             if not owner:
                 continue
-            values = dict(code=codes, name=name, body=body, platform=cfg["platform"],
-                          sender=[{"id": sender["id"]}],
-                          date=int(date.timestamp() * 1000))
-            if link:
-                values["source_link"] = {"text": "查看原消息", "link": link}
+            values = dict(common, code=codes, name=name)
             if kind:
                 values["kind"] = kind
             rows.append((owner, {cfg["fields"][k]: v for k, v in values.items()}))
         return rows
+
+    def source_key(self, message, row):
+        """普通任务按款式去重，待确认目录只按消息去重。"""
+        fields = self.config["fields"]
+        return message["message_id"], row.get(fields["code"], ""), row.get(fields["name"], "")
 
     @staticmethod
     def next_owner(pool, previous):
@@ -321,13 +345,14 @@ class VisualSync:
         fields = self.config["fields"]
         rows = []
         for owner, row in self.plan(message):
-            source = (message["message_id"], row[fields["code"]], row[fields["name"]])
+            source = self.source_key(message, row)
             if source in seen:
                 continue
             seen.add(source)
-            pool = self.owner_routes.get(owner, [owner])
-            rotation[owner] = self.next_owner(pool, rotation.get(owner))
-            row[fields["owner"]] = [{"id": self.members[rotation[owner]]}]
+            if owner is not None:
+                pool = self.owner_routes.get(owner, [owner])
+                rotation[owner] = self.next_owner(pool, rotation.get(owner))
+                row[fields["owner"]] = [{"id": self.members[rotation[owner]]}]
             rows.append(row)
         return rows
 
@@ -338,7 +363,7 @@ class VisualSync:
         if plan is None:
             plan = self.plan(message)
         for owner, row in plan:
-            source = json.dumps([message["message_id"], row[fields["code"]], row[fields["name"]]])
+            source = json.dumps(self.source_key(message, row))
             pool = self.owner_routes.get(owner, [owner])
             # 先取得该款的唯一登记位置。重复事件和并行读取都不会多占轮次。
             slot = query(db,
@@ -348,7 +373,7 @@ class VisualSync:
             ).fetchone()
             if slot is None:
                 logger.info("[优化] 已跳过（重复群消息） 商品=%s %s message=%s",
-                            row[fields["code"]], row[fields["name"]], message["message_id"])
+                            row.get(fields["code"], ""), row.get(fields["name"], "待确认目录"), message["message_id"])
                 continue
             assignee = pool[0]
             if len(pool) > 1:
@@ -356,7 +381,8 @@ class VisualSync:
                 assignee = self.next_owner(pool, previous[0] if previous else None)
                 query(db, "INSERT INTO owner_rotation(owner, last_member) VALUES (?,?) "
                            "ON CONFLICT(owner) DO UPDATE SET last_member=excluded.last_member", (owner, assignee))
-            row[fields["owner"]] = [{"id": self.members[assignee]}]
+            if assignee is not None:
+                row[fields["owner"]] = [{"id": self.members[assignee]}]
             query(db, "UPDATE jobs SET payload=? WHERE id=?", (json.dumps(row, ensure_ascii=False), slot[0]))
             if owner != assignee:
                 logger.info("视觉需求承接 款号=%s 原认领人=%s 负责人=%s", row[fields["code"]], owner, assignee)
@@ -399,6 +425,11 @@ class VisualSync:
         if body.strip():
             lines.append(f"**修改内容：**\n{escape_text(body, limit=None)}")
         lines.extend([f'**负责人：** <at id="{owner_id}"></at>', f'**视觉设计：** <at id="{designer}"></at>'])
+        return self.visual_card(row, record, f"数据包{kind} · 负责人提醒", "purple", lines)
+
+    def visual_card(self, row, record, title, color, lines):
+        """两类通知都保留原消息和飞书记录入口。"""
+        fields = self.config["fields"]
         url = f"https://feishu.cn/base/{self.client.settings.base_token}?table={self.config['table']}"
         buttons = []
         source = row.get(fields["source_link"], {}).get("link")
@@ -411,9 +442,24 @@ class VisualSync:
                       "behaviors": [{"type": "open_url", "default_url": link}]}
             columns.append({"tag": "column", "width": "auto", "elements": [button]})
         return {"schema": "2.0",
-                "header": {"template": "purple", "title": {"tag": "plain_text", "content": f"数据包{kind} · 负责人提醒"}},
+                "header": {"template": color, "title": {"tag": "plain_text", "content": title}},
                 "body": {"elements": [{"tag": "markdown", "content": "\n".join(lines)},
                                       {"tag": "column_set", "flex_mode": "none", "columns": columns}]}}
+
+    def notify_directory_review(self, row, record, body, key):
+        """复用视觉群异常接收人及逐人回执，不向未确认的美工派单。"""
+        path = self.client.settings.fields_path.parent / "notifications.toml"
+        config = load_notifications(path, "error")
+        recipients = [person for person in config.get("recipients", []) if person["enabled"]]
+        if not recipients:
+            logger.warning("[优化] 目录已登记，未启用待确认提醒 record=%s", record)
+            return
+        lines = ["群消息未逐款列出货号，已在优化表登记。请对照目录和已有任务核实款式及负责人，避免重复派单。",
+                 escape_text(body, limit=1000)]
+        card = self.visual_card(row, record, "视觉群优化 · 目录待确认", "orange", lines)
+        if not deliver_notice(record, {}, self.client, recipients, "error", version=f"directory/{key}",
+                              content=card, source="优化", title="目录待确认"):
+            raise RuntimeError("目录待确认提醒发送失败")
 
     def register_images(self, db, message):
         """保存待同步图片。参数 db：同步状态库；message：命中需求的群消息。返回值：无，随需求一起提交。"""
@@ -466,8 +512,15 @@ class VisualSync:
             attempt = notifications + 1
             owner = "待解析"
             product = key
+            review = False
             try:
                 row = json.loads(payload)
+                review = fields["owner"] not in row and fields["code"] not in row
+                if review:
+                    self.notify_directory_review(row, record, notification_body, key)
+                    query(db, "UPDATE jobs SET sent=1 WHERE id=?", (key,))
+                    db.commit()
+                    continue
                 product = f"{row.get(fields['code'], '')} {row.get(fields['name'], '')}".strip()
                 owner_id = row[fields["owner"]][0]["id"]
                 owner = next((name for name, uid in self.members.items() if uid == owner_id), owner_id)
@@ -493,6 +546,9 @@ class VisualSync:
                 db.commit()
                 logger.exception("[优化] 发送失败 商品=%s 接收人=%s 第 %s/%s 次，%s record=%s",
                                  product, owner, attempt, MAX_ATTEMPTS, retry_result(attempt), record)
+                # 目录提醒与告警使用同一名单，失败时只重试原卡片。
+                if review:
+                    continue
                 stage = "发送负责人提醒"
                 send_error(record, stage, exc, self.client, title=product,
                            visual=True, table_id=self.config["table"],
@@ -664,6 +720,10 @@ def main():
         counts["读取"] += 1
         counts["拟入表消息" if rows else "跳过消息"] += 1
         for row in rows:
+            if fields["owner"] not in row:
+                counts["目录待确认"] += 1
+                logger.info("预览 %s 目录待确认，暂不派单", message["message_id"])
+                continue
             kind = row.get(fields["kind"], "类型留空")
             counts[kind] += 1
             logger.info("预览 %s %s %s %s → %s", message["message_id"], kind, row[fields["code"]],

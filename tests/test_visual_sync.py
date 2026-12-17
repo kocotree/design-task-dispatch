@@ -66,6 +66,93 @@ def test_preview_mentions_variants_and_partial_match():
     worker.client.create_visual_record.assert_not_called()
 
 
+@pytest.mark.parametrize("text", [
+    "Y:\\设计组\\数据包\\2026\\批量目录\n去掉抗菌相关已修改（公司需求） @_user_1",
+    "X:\\视觉部\\详情页\\去抗菌文案版本\n10A抗菌文案去掉已经修改完，各个平台可以替换了 @_user_1",
+    "Y:\\设计组\\批量目录  详情页已修改，请各平台同步 @_user_1",
+    "主图已替换，详见 smb://files/设计/本批 @_user_1",
+], ids=["batch", "details", "inline", "smb"])
+def test_directory_change_without_codes_is_registered_for_review(text):
+    worker = worker_with_catalog()
+    msg = message(worker, worker.config["conditional_mention"], text)
+    seen, rotation = set(), {}
+    rows = worker.preview(msg, seen, rotation)
+    assert len(rows) == 1
+    row = rows[0]
+    assert not row.get("货号") and not row.get("品名") and not row.get("负责人")
+    assert row["修改信息"].startswith("【待确认】")
+    assert row["修改信息"].endswith(text.replace("@_user_1", "@同事"))
+    assert row["需求类型"] == "优化" and row["同步平台"] == "全平台"
+    assert row["视觉设计"] == [{"id": "designer"}] and row["发布时间"]
+    assert row["原消息链接"]["link"].endswith("openChatId=oc_test&position=0")
+    assert worker.preview(msg, seen, rotation) == []
+    assert rotation == {}
+    assert preview(worker, msg) == rows
+    worker.client.create_visual_record.assert_not_called()
+
+
+@pytest.mark.parametrize("text", [
+    "Y:\\设计组\\已修改\\批量包", "Y:\\设计组\\本批\n不用修改", "Y:\\设计组\\本批\n需要替换吗？",
+    "详情页已修改 https://example.com/abc", "Y:\\设计组\\本批\n还要改动吗？", "首页文案已修改",
+    "Y:\\设计组\\本批\n暂不替换", "Y:\\设计组\\本批\n无需更新", "Y:\\设计组\\本批\n先别修改",
+])
+def test_directory_review_requires_actionable_change_outside_path(text):
+    worker = worker_with_catalog()
+    for key in ("always_mention", "conditional_mention"):
+        assert not preview(worker, message(worker, worker.config[key], text))
+
+
+def test_directory_uses_existing_sender_filter_and_never_duplicates_a_product():
+    worker = worker_with_catalog()
+    text = "详情已修改\nY:\\设计组\\整批"
+    msg = message(worker, worker.config["conditional_mention"], text)
+    assert not preview(worker, dict(msg, deleted=True))
+    assert not preview(worker, dict(msg, sender={"sender_type": "app"}))
+    assert not preview(worker, message(worker, "other", text))
+    assert not preview(worker, dict(msg, msg_type="file"))
+    normal = message(worker, worker.config["conditional_mention"], "ABC1234 帽子\n" + text)
+    assert [r.get("货号") for r in preview(worker, normal)] == ["ABC1234"]
+
+
+def test_directory_review_retries_only_unsent_notice_after_restart(tmp_path, monkeypatch):
+    from app.config import Settings
+    from app.feishu import FeishuClient
+
+    worker = worker_with_catalog()
+    worker.client.settings = Settings("data", "secret", "base", "table", "token", tmp_path / "fields.json",
+                                      rules_cache_path=tmp_path / "rules.json", visual_sync_chat_id="oc_test",
+                                      alert_app_id="bot", alert_app_secret="test")
+    (tmp_path / "notifications.toml").write_text(
+        '[error]\nenabled=true\n[[error.recipients]]\nenabled=true\nname="值班人"\nopen_id="ou_review"\n')
+    msg = message(worker, worker.config["always_mention"], "")
+    msg.update(msg_type="post", body={"content": json.dumps({"title": "详情已修改", "content": [
+        [{"tag": "text", "text": r"\\files\设计\整批"}], [{"tag": "img", "image_key": "img1"}]]})})
+    worker.client.create_visual_record.return_value = "rec_review"
+    worker.client.upload_message_image.return_value = "file1"
+    send = Mock(side_effect=[RuntimeError("网络中断"), "om_done"])
+    monkeypatch.setattr(FeishuClient, "send_card", send)
+    monkeypatch.setattr("app.visual_sync.time.time", lambda: now)
+    for now in (100, 129, 130, 500):
+        with worker.open_store(10) as db:
+            rows = worker.queue_message(db, msg)
+            db.commit()
+            assert len(rows) == int(now == 100)
+            worker.deliver(db)
+            assert send.call_count == (1 if now < 130 else 2)
+    worker.client.create_visual_record.assert_called_once()
+    table, fields, _ = worker.client.create_visual_record.call_args.args
+    assert table == worker.config["table"]
+    assert fields["消息附件"] == [{"file_token": "file1"}]
+    assert "负责人" not in fields and "待确认" in fields["修改信息"]
+    first, second = send.call_args_list
+    assert first.args == second.args
+    recipient, card, _ = first.args
+    assert recipient == "ou_review"
+    assert "待确认" in card["header"]["title"]["content"]
+    assert "record=rec_review" in json.dumps(card)
+    assert "openChatId=oc_test" in json.dumps(card)
+
+
 def test_pagination_excludes_before_start_and_next_window():
     worker = worker_with_catalog()
     worker.client.material_get.side_effect = [
