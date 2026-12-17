@@ -72,7 +72,8 @@ def test_preview_mentions_variants_and_partial_match():
     "Y:\\设计组\\批量目录  详情页已修改，请各平台同步 @_user_1",
     "主图已替换，详见 smb://files/设计/本批 @_user_1",
     "Y:\\设计组\\ABC1111帽子\\加赠品\nY:\\设计组\\ABC2222围巾\\加赠品\n两款主图加了赠品信息 @_user_1",
-], ids=["batch", "details", "inline", "smb", "gift-added"])
+    "防晒数据加备注“符合GB/T18830-2009”，多款已完成\nY:\\设计组\\本批 @_user_1",
+], ids=["batch", "details", "inline", "smb", "gift-added", "standard-in-note"])
 def test_directory_change_without_codes_is_registered_for_review(text):
     worker = worker_with_catalog()
     msg = message(worker, worker.config["conditional_mention"], text)
@@ -96,6 +97,8 @@ def test_directory_change_without_codes_is_registered_for_review(text):
     "Y:\\设计组\\已修改\\批量包", "Y:\\设计组\\本批\n不用修改", "Y:\\设计组\\本批\n需要替换吗？",
     "详情页已修改 https://example.com/abc", "Y:\\设计组\\本批\n还要改动吗？", "首页文案已修改",
     "Y:\\设计组\\本批\n暂不替换", "Y:\\设计组\\本批\n无需更新", "Y:\\设计组\\本批\n先别修改",
+    "Y:\\设计组\\本批\n这批不加备注", "Y:\\设计组\\本批\n尚未加备注",
+    "Y:\\设计组\\本批\n符合GB/T18830-2009", "Y:\\设计组\\加备注\\批量包",
 ])
 def test_directory_review_requires_actionable_change_outside_path(text):
     worker = worker_with_catalog()

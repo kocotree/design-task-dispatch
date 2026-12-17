@@ -176,15 +176,17 @@ def demand_type(text, config):
 
 def directory_change(text, config):
     """只认路径外的修改说明，避免把文件夹名中的「修改」当成通知。"""
-    # 将口语写法归一到现有的「加赠品」规则，原文仍原样入表。
+    # 仅将口语写法归一到现有规则，原文仍原样入表。
     text = text.replace("加了赠品", "加赠品")
+    text = re.sub(r"(?<!增)加了?备注", "增加备注", text)
     # 支持路径后同一行的「详情页已修改」等说明，普通目录名可含空格。
     path = (r"(?im)(?<![a-z0-9])(?:[a-z]:[\\/]|\\\\|smb://)\S[^\n]*?"
             r"(?=$|[ \t]+(?:主图|详情页?|图片|文案|数据包)?已(?:经)?(?:" + config["change_pattern"] + "))")
     description, paths = re.subn(path, "", text)
     if not paths or demand_type(description, config) != "优化":
         return False
-    negative = r"(?:不用|无需|不需要|不要|先别|暂不|取消|不必).{0,8}(?:" + config["change_pattern"] + ")"
+    negative = (r"(?:(?:不用|无需|不需要|不要|先别|暂不|取消|不必).{0,8}|(?:不|未|没|没有)\s*)"
+                r"(?:" + config["change_pattern"] + ")")
     return not re.search(r"[?？吗]|是否|么\s*$|" + negative, description)
 
 
@@ -196,6 +198,8 @@ def products(text, config):
     lines = []
     for line in text.splitlines():
         line = re.split(r"[A-Za-z]:[\\/]|\\\\|https?://|@", line, maxsplit=1)[0].strip()
+        # 文案中的国标号如 GB/T18830-2009 不能拆成 T18830 款。
+        line = re.sub(r"(?i)(?<![a-z0-9])GB\s*[/／]\s*T\s*\d{4,}(?:[-—]\d{4})?", "", line).strip()
         if not line:
             continue
         positions = list(pattern.finditer(line))
