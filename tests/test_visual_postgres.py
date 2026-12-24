@@ -344,3 +344,30 @@ def test_standby_checks_schema_but_requires_empty_tables(pg):
     with pytest.raises(ValueError, match="非空"):
         check_standby(pg)
     assert pg.execute("SELECT cursor FROM progress").fetchone() == (123,)
+
+
+def test_pg_person_owner_and_pending_product_survive_replay(pg, monkeypatch):
+    from app.visual_state import main
+
+    main(["migrate"])
+    worker = worker_with_catalog()
+    worker.client.settings = SimpleNamespace(base_token="test", members_table_id="load")
+    worker.catalog[0]["fields"]["负责人"] = [{"id": "c", "name": "甲"}]
+    worker.client.get_records.return_value = [{"fields": {"人员": [{"id": "c"}]}}]
+    worker.client.create_visual_record.side_effect = ["rec1", "rec2"]
+    worker.bot = Mock()
+    monkeypatch.setattr("app.visual_sync.alert_open_id", lambda uid, *_: "alert_" + uid)
+    error = Mock()
+    monkeypatch.setattr("app.visual_sync.send_error", error)
+    msg = message(worker, worker.config["always_mention"], "ABC1234帽子 上新\nABC1234手套 上新")
+    for expected in (2, 0):
+        with pg.transaction():
+            assert len(worker.queue_message(pg, msg)) == expected
+        worker.deliver(pg)
+    assert worker.client.create_visual_record.call_count == 2
+    worker.client.get_records.assert_called_once_with("load", fields=["人员"])
+    worker.bot.send_card.assert_called_once()
+    assert worker.bot.send_card.call_args.args[0] == "alert_c"
+    assert pg.execute("SELECT sent, notify_attempts, retry_at IS NULL FROM jobs ORDER BY sent").fetchall() == [
+        (0, 0, True), (1, 1, False)]
+    error.assert_not_called()

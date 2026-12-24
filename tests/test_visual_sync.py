@@ -50,7 +50,9 @@ def test_preview_mentions_variants_and_partial_match():
     text = "@_user_1\nABC1234帽子（青少年） 主图修改\nXYZ0000手套 数据包已完成"
     for who in ("always_mention", "conditional_mention"):
         rows = preview(worker, message(worker, worker.config[who], text))
-        assert len(rows) == 1
+        assert len(rows) == 2
+        assert rows[1]["货号"] == "XYZ0000" and "负责人" not in rows[1]
+        assert "未找到" in rows[1]["修改信息"]
         assert rows[0]["负责人"] == [{"id": "b"}]
         assert rows[0]["品名"] == "帽子（青少年）"
         assert rows[0]["修改信息"] == text.replace("@_user_1", "@同事")
@@ -461,3 +463,107 @@ def test_migration_preserves_pending_and_finished_notifications():
             VisualSync.prepare_jobs(db)
             assert db.execute("SELECT notify_attempts, retry_at FROM jobs ORDER BY id").fetchall() == [
                 (1, 100), (2, 130), (3, None)]
+
+
+def test_person_owner_uses_open_id_and_preserves_old_selection():
+    worker = worker_with_catalog()
+    worker.catalog[0]["fields"]["负责人"] = [{"id": "a", "name": "同名&乙"}]
+    worker.catalog[1]["fields"]["负责人"] = ["乙"]
+    msg = message(worker, worker.config["conditional_mention"],
+                  "<p>ABC1234帽子 数据包已完成</p><p>Y:\\整包</p>\nABC1234帽子（青少年） 主图修改")
+    rows = preview(worker, msg)
+    assert [(r["品名"], r["负责人"]) for r in rows] == [
+        ("帽子", [{"id": "a"}]), ("帽子（青少年）", [{"id": "b"}])]
+
+
+def test_person_in_load_table_by_id_can_take_visual_work_without_changing_rotation():
+    worker = worker_with_catalog()
+    worker.client.settings.members_table_id = "load"
+    worker.client.get_records.return_value = [{"fields": {"人员": [{"id": "c", "name": "丙"}]}}]
+    worker.catalog[0]["fields"]["负责人"] = [{"id": "c", "name": "同名&甲"}]
+    msg = message(worker, worker.config["conditional_mention"], "ABC1234帽子 数据包已完成")
+    rotation = {}
+    assert worker.preview(msg, set(), rotation)[0]["负责人"] == [{"id": "c"}]
+    assert worker.owner_routes.get("丙") is None
+
+
+@pytest.mark.parametrize("people", [[], [{"id": "a"}, {"id": "b"}], [{"id": "unknown", "name": "甲"}]])
+def test_unresolved_product_retained_once_without_an_assignee(people):
+    worker = worker_with_catalog()
+    worker.client.settings.members_table_id = "load"
+    worker.client.get_records.return_value = []
+    worker.catalog[0]["fields"]["负责人"] = people
+    msg = message(worker, worker.config['conditional_mention'], 'ABC1234帽子 主图修改')
+    seen, rotation = set(), {}
+    row, = worker.preview(msg, seen, rotation)
+    assert row['货号'] == 'ABC1234' and '负责人' not in row
+    assert row['修改信息'].startswith('【待确认】')
+    assert worker.preview(msg, seen, rotation) == [] and not rotation
+
+
+def test_same_code_with_another_product_name_is_not_misrouted():
+    worker = worker_with_catalog()
+    worker.catalog[0]["fields"]["负责人"] = [{"id": "a"}]
+    worker.catalog.append({"record_id": "other", "fields": {"货号+品名": "ABC8888 手套", "负责人": "乙"}})
+    msg = message(worker, worker.config["always_mention"], "ABC1234手套 数据包已完成\nABC1234帽子 数据包已完成")
+    first, second = preview(worker, msg)
+    assert first["品名"] == "手套" and "负责人" not in first
+    assert second["负责人"] == [{"id": "a"}]
+
+
+def test_unassigned_products_are_registered_once_without_sending_any_card(monkeypatch):
+    worker = worker_with_catalog()
+    worker.bot = Mock()
+    worker.client.create_visual_record.return_value = "rec"
+    review = Mock()
+    error = Mock()
+    monkeypatch.setattr(worker, "notify_directory_review", review)
+    monkeypatch.setattr("app.visual_sync.send_error", error)
+    monkeypatch.setattr("app.visual_sync.alert_open_id", lambda uid, *_: uid)
+    msg = message(worker, worker.config["always_mention"],
+                  "<p>ABC1234帽子 主图修改</p><p>Y:\\路径</p><p>ABC9999手套 数据包已完成</p>")
+    with sqlite3.connect(":memory:") as db:
+        worker.prepare_jobs(db)
+        rows = worker.queue_message(db, msg)
+        assert [r["货号"] for r in rows] == ["ABC1234", "ABC9999"]
+        assert worker.queue_message(db, msg) == []
+        worker.deliver(db)
+        worker.deliver(db)
+        assert db.execute("SELECT record, notify_attempts, retry_at FROM jobs WHERE sent=0").fetchall() == [
+            ("rec", 0, None)]
+    assert worker.client.create_visual_record.call_count == 2
+    worker.bot.send_card.assert_called_once()
+    recipient, card, _ = worker.bot.send_card.call_args.args
+    assert recipient == "a"
+    assert card["header"]["title"]["content"] == "数据包优化 · 负责人提醒"
+    assert "<p>" not in card["body"]["elements"][0]["content"]
+    review.assert_not_called()
+    error.assert_not_called()
+
+
+def test_person_owner_version_and_mismatch():
+    worker = worker_with_catalog()
+    for row, variant, uid in zip(worker.catalog, ("儿童", "成人"), ("a", "b")):
+        row["fields"].update({"货号+品名": f"ABC1234 轻薄亲子外套-{variant}（亲子款）",
+                              "负责人": [{"id": uid}]})
+    msg = message(worker, worker.config["always_mention"],
+                  "ABC1234轻薄外套(成人款) 上新\nABC1234轻薄亲子外套 上新\nABC1234速干裤 上新")
+    adult, unspecified, conflict = preview(worker, msg)
+    assert adult["负责人"] == [{"id": "b"}]
+    assert "负责人" not in unspecified
+    assert "负责人" not in conflict and "品名" in conflict["修改信息"]
+
+
+def test_old_and_new_records_same_owner_preserve_rotation():
+    worker = VisualSync(Mock(settings=SimpleNamespace(visual_sync_chat_id="oc_test")))
+    worker.catalog = [{"record_id": str(i), "fields": {"货号+品名": "ABC1234 帽子", "负责人": owner}}
+                      for i, owner in enumerate([["青提"], [{"id": worker.members["青提"]}]])]
+    msg = message(worker, worker.config["always_mention"], "ABC1234帽子 上新")
+    assert preview(worker, msg)[0]["负责人"] == [{"id": worker.members["塔可"]}]
+
+
+def test_legacy_selection_keeps_code_fallback_for_old_abbreviated_titles():
+    worker = worker_with_catalog()
+    worker.catalog = worker.catalog[:1]
+    msg = message(worker, worker.config["always_mention"], "ABC1234防晒帽 主图修改")
+    assert preview(worker, msg)[0]["负责人"] == [{"id": "a"}]

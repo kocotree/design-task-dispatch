@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo
 from app.config import ROOT, Settings
 from app.feishu import FeishuClient
 from app.notifications import alert_open_id, deliver as deliver_notice, escape_text, load_notifications, send_error
-from app.recommendation import product_owner
+from app.recommendation import product_owner, user_ids
 from app.rules import plain
 from app.visual_state import check_progress, postgres, uses_postgres
 
@@ -139,7 +139,12 @@ def message_text(message, *, include_mentions=True):
     body = json.loads(message["body"]["content"])
     mentions = {item["key"]: ("@" + item["name"] if include_mentions else "") for item in message.get("mentions", [])}
     if message["msg_type"] == "text":
-        return re.sub(r"@_user_\d+", lambda m: mentions.get(m[0], m[0]), body["text"])
+        text = re.sub(r"@_user_\d+", lambda m: mentions.get(m[0], m[0]), body["text"])
+        # 飞书粘贴的段落有时以 HTML 文本返回，路径不能吞掉下一段的货号。
+        if re.search(r"(?i)<p>.*?</p>", text, re.S):
+            text = re.sub(r"(?i)</p>\s*<p>|<br\s*/?>", "\n", text)
+            text = re.sub(r"(?i)</?p>", "", text)
+        return text
     lines = [body["title"]] if body.get("title") else []
     for paragraph in body.get("content", body.get("content_v2", [])):
         pieces = []
@@ -245,6 +250,8 @@ class VisualSync:
         recommendation = json.loads((ROOT / "config/recommendation.json").read_text())
         self.product = dict(recommendation["product"], code_pattern=self.config["code_pattern"])
         self.members = recommendation["members"]
+        self.member_field = recommendation["member_field"]
+        self.roster = None
         self.owner_routes = self.config.get("owner_routes", {})
         for owner, pool in self.owner_routes.items():
             if (not isinstance(pool, list) or not pool or any(n not in self.members for n in pool)
@@ -252,12 +259,37 @@ class VisualSync:
                 raise ValueError(f"视觉群承接人员配置无效：{owner}")
         self.catalog = None
 
+    def owner_label(self, value):
+        """兼容旧多选和飞书人员字段。仅按人员 ID 认人，不猜昵称。"""
+        if isinstance(value, list):
+            if len(value) != 1:
+                return ""
+            value = value[0]
+        if isinstance(value, dict) and ("id" in value or "name" in value):
+            uid = value.get("id")
+            if not isinstance(uid, str) or not uid:
+                return ""
+            for name, configured in self.members.items():
+                if uid == configured:
+                    return name
+            # 新成员必须同时在负荷表和商品归属表中，不能凭显示名加入轮转。
+            table = getattr(self.client.settings, "members_table_id", "")
+            if not table:
+                return ""
+            if self.roster is None:
+                rows = self.client.get_records(table, fields=[self.member_field])
+                self.roster = {uid for row in rows for uid in user_ids(row["fields"].get(self.member_field))}
+            return uid if uid in self.roster else ""
+        label = plain(value)
+        return label if label in self.members or label in self.owner_routes else ""
+
     def resolve(self, codes, name):
-        """功能说明：按完整货号组合和品名版本查认领人。参数 codes：货号串；name：通知品名。返回值：品名与原认领人姓名，未匹配返回空。"""
+        """功能说明：按完整货号组合和品名版本查认领人。参数 codes：货号串；name：通知品名。返回值：品名、原认领人和待确认原因。"""
         pattern = re.compile(self.config["code_pattern"], re.I)
         target = set(codes.split())
         if self.catalog is None:
             self.catalog = []
+            self.roster = None
             try:
                 for source in self.product["sources"]:
                     table = getattr(self.client.settings, source["table_setting"])
@@ -268,20 +300,33 @@ class VisualSync:
                 raise
             logger.info("年度数据包归属已加载，共 %d 条", len(self.catalog))
 
-        def normalized(value):
-            """统一全半角、空白和版本括注，用于对照两个来源的商品名称。"""
-            return "".join(ch for ch in unicodedata.normalize("NFKC", value).replace("版)", ")") if ch.isalnum())
-
-        candidates, named = [], []
+        field = self.product["owner_field"]
+        titles = []
         for record in self.catalog:
             title = plain(record["fields"].get(self.product["title_field"]))
-            if set(pattern.findall(title.upper())) != target:
-                continue
+            if set(pattern.findall(title.upper())) == target:
+                titles.append((record, pattern.sub("", title).strip(" -、+，")))
+        # 旧表多选沿用原有货号兜底。人员字段需区分同一货号下的版本和错填的品名。
+        owners = [r["fields"].get(field) for r, _ in titles]
+        people = any(isinstance(value, dict) and "id" in value or
+                     isinstance(value, list) and user_ids(value) for value in owners)
+
+        def normalized(value):
+            value = unicodedata.normalize("NFKC", value).replace("版)", ")")
+            if people:
+                value = re.sub(r"亲子款?", "", value.casefold())
+                value = value.replace("成人款", "成人").replace("儿童款", "儿童")
+            return "".join(ch for ch in value if ch.isalnum())
+
+        key = normalized(name)
+        candidates, named, variants = [], [], []
+        for record, catalog_name in titles:
             candidates.append(record)
-            catalog_name = pattern.sub("", title).strip(" -、+，")
-            key = normalized(catalog_name)
-            if key and normalized(name).startswith(key):
-                named.append((len(key), record, catalog_name))
+            product_key = normalized(catalog_name)
+            if product_key and key.startswith(product_key):
+                named.append((len(product_key), record, catalog_name))
+            elif product_key in (key + "成人", key + "儿童", key + "单款", key + "拼款"):
+                variants.append(record)
         if named:
             length = max(item[0] for item in named)
             candidates = [record for size, record, _ in named if size == length]
@@ -289,17 +334,25 @@ class VisualSync:
             # 源品名后紧跟操作描述时截断；保留消息明确写出的版本括注。
             if "(" not in name and "（" not in name:
                 name = " ".join(best.split())
+        elif people and key and any(title for _, title in titles):
+            # 省略版本时，仍须通过下方的负责人一致性检查。
+            if not variants:
+                return name, None, "货号与数据包品名不一致，请核对款式及版本。"
+            candidates = variants
+
+        # 复用平台与组合款规则时仅转换副本，不改变同一批次中其他款式的匹配依据。
+        candidates = [dict(r, fields={**r["fields"], field: self.owner_label(r["fields"].get(field))})
+                      for r in candidates]
         owner, reason, _, _ = product_owner({"title": codes, "platform": self.config["platform"]},
                                             candidates, self.product)
-        if owner not in self.members and owner not in self.owner_routes:
-            logger.info("跳过款号 %s：%s", codes, reason)
-            return name, None
+        if not owner:
+            return name, None, reason
         if not name and candidates:
             name = pattern.sub("", plain(candidates[0]["fields"][self.product["title_field"]])).strip(" -")
-        return name, owner
+        return name, owner, ""
 
     def plan(self, message):
-        """功能说明：提取待登记款式。参数 message：一条真实群消息。返回值：已匹配的原认领人、需求字段组成的列表。"""
+        """功能说明：提取待登记款式。参数 message：一条真实群消息。返回值：原认领人和登记字段，待确认时认领人为空。"""
         cfg = self.config
         mentions = {x["id"] for x in message.get("mentions", [])}
         sender = message.get("sender", {})
@@ -326,10 +379,13 @@ class VisualSync:
         for codes, name, kind in items:
             if not kind and cfg["always_mention"] not in mentions:
                 continue
-            name, owner = self.resolve(codes, name)
-            if not owner:
-                continue
+            name, owner, reason = self.resolve(codes, name)
             values = dict(common, code=codes, name=name)
+            if not owner:
+                if not kind:
+                    continue
+                values["body"] = f"【待确认】{reason}\n{body}"
+                logger.warning("[优化] 款式待确认 %s %s", codes, reason)
             if kind:
                 values["kind"] = kind
             rows.append((owner, {cfg["fields"][k]: v for k, v in values.items()}))
@@ -358,7 +414,8 @@ class VisualSync:
             if owner is not None:
                 pool = self.owner_routes.get(owner, [owner])
                 rotation[owner] = self.next_owner(pool, rotation.get(owner))
-                row[fields["owner"]] = [{"id": self.members[rotation[owner]]}]
+                assignee = rotation[owner]
+                row[fields["owner"]] = [{"id": self.members.get(assignee, assignee)}]
             rows.append(row)
         return rows
 
@@ -388,7 +445,7 @@ class VisualSync:
                 query(db, "INSERT INTO owner_rotation(owner, last_member) VALUES (?,?) "
                            "ON CONFLICT(owner) DO UPDATE SET last_member=excluded.last_member", (owner, assignee))
             if assignee is not None:
-                row[fields["owner"]] = [{"id": self.members[assignee]}]
+                row[fields["owner"]] = [{"id": self.members.get(assignee, assignee)}]
             query(db, "UPDATE jobs SET payload=? WHERE id=?", (json.dumps(row, ensure_ascii=False), slot[0]))
             if owner != assignee:
                 logger.info("视觉需求承接 款号=%s 原认领人=%s 负责人=%s", row[fields["code"]], owner, assignee)
@@ -503,8 +560,13 @@ class VisualSync:
                     row = json.loads(payload)
                     self.attach_images(db, json.loads(source)[0], row)
                     record = self.client.create_visual_record(self.config["table"], row, key)
-                    query(db, "UPDATE jobs SET record=?, retry_at=0 WHERE id=?", (record, key))
+                    # 待核对的款式只登记，不计为已发送，也不进入提醒重试队列。
+                    pending = fields["code"] in row and fields["owner"] not in row
+                    query(db, "UPDATE jobs SET record=?, retry_at=? WHERE id=?", (record, None if pending else 0, key))
                     db.commit()
+                    if pending:
+                        logger.info("[优化] 已登记待确认款式 %s record=%s", row[fields["code"]], record)
+                        continue
                 except Exception as exc:
                     query(db, "UPDATE jobs SET retry_at=? WHERE id=?", (retry_at(attempt), key))
                     db.commit()
@@ -727,13 +789,14 @@ def main():
         counts["拟入表消息" if rows else "跳过消息"] += 1
         for row in rows:
             if fields["owner"] not in row:
-                counts["目录待确认"] += 1
-                logger.info("预览 %s 目录待确认，暂不派单", message["message_id"])
+                label = "款式待确认" if fields["code"] in row else "目录待确认"
+                counts[label] += 1
+                logger.info("预览 %s %s %s，暂不派单", message["message_id"], label, row.get(fields["code"], ""))
                 continue
             kind = row.get(fields["kind"], "类型留空")
             counts[kind] += 1
             logger.info("预览 %s %s %s %s → %s", message["message_id"], kind, row[fields["code"]],
-                        row[fields["name"]], names[row[fields["owner"]][0]["id"]])
+                        row[fields["name"]], names.get(row[fields["owner"]][0]["id"], "负荷表成员"))
     logger.info("只读回放完成 %s", dict(counts))
 
 
