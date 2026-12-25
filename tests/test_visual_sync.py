@@ -536,7 +536,9 @@ def test_unassigned_products_are_registered_once_without_sending_any_card(monkey
     recipient, card, _ = worker.bot.send_card.call_args.args
     assert recipient == "a"
     assert card["header"]["title"]["content"] == "数据包优化 · 负责人提醒"
-    assert "<p>" not in card["body"]["elements"][0]["content"]
+    from app.notifications import escape_text
+    original = json.loads(msg["body"]["content"])["text"]
+    assert escape_text(original, limit=None) in card["body"]["elements"][0]["content"]
     review.assert_not_called()
     error.assert_not_called()
 

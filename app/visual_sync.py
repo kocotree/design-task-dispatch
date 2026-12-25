@@ -139,12 +139,7 @@ def message_text(message, *, include_mentions=True):
     body = json.loads(message["body"]["content"])
     mentions = {item["key"]: ("@" + item["name"] if include_mentions else "") for item in message.get("mentions", [])}
     if message["msg_type"] == "text":
-        text = re.sub(r"@_user_\d+", lambda m: mentions.get(m[0], m[0]), body["text"])
-        # 飞书粘贴的段落有时以 HTML 文本返回，路径不能吞掉下一段的货号。
-        if re.search(r"(?i)<p>.*?</p>", text, re.S):
-            text = re.sub(r"(?i)</p>\s*<p>|<br\s*/?>", "\n", text)
-            text = re.sub(r"(?i)</?p>", "", text)
-        return text
+        return re.sub(r"@_user_\d+", lambda m: mentions.get(m[0], m[0]), body["text"])
     lines = [body["title"]] if body.get("title") else []
     for paragraph in body.get("content", body.get("content_v2", [])):
         pieces = []
@@ -197,6 +192,10 @@ def directory_change(text, config):
 
 def products(text, config):
     """功能说明：按商品段落提取独立款及组合。参数 text：消息正文；config：匹配规则。返回值：货号、品名及需求类型序列。"""
+    # 只清理解析副本，入表原文与通知正文沿用原格式。
+    if re.search(r"(?i)<p>.*?</p>", text, re.S):
+        text = re.sub(r"(?i)</p>\s*<p>|<br\s*/?>", "\n", text)
+        text = re.sub(r"(?i)</?p>", "", text)
     sections = []
     header = []
     pattern = re.compile(config["code_pattern"])

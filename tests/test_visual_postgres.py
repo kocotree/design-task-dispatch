@@ -371,3 +371,24 @@ def test_pg_person_owner_and_pending_product_survive_replay(pg, monkeypatch):
     assert pg.execute("SELECT sent, notify_attempts, retry_at IS NULL FROM jobs ORDER BY sent").fetchall() == [
         (0, 0, True), (1, 1, False)]
     error.assert_not_called()
+
+
+def test_release_allows_only_registered_manual_reviews(pg):
+    from app.visual_state import main
+    from ci.check import check_unsent
+
+    main(["migrate"])
+    fields = worker_with_catalog().config["fields"]
+    pending = {"货号": "ABC1234", "修改信息": "【待确认】品名冲突"}
+    pg.execute("INSERT INTO jobs(id,source,payload,record,retry_at) VALUES ('j','s',%s,'rec',NULL)",
+               (json.dumps(pending),))
+    check_unsent(pg, fields)
+    for invalid in ({"负责人": [{"id": "a"}]}, {"货号": ""}, {"修改信息": "业务消息"}):
+        pg.execute("UPDATE jobs SET payload=%s", (json.dumps(pending | invalid),))
+        with pytest.raises(ValueError):
+            check_unsent(pg, fields)
+    for record, retry, attempts in [(None, None, 0), ("rec", 0, 0), ("rec", None, 1)]:
+        pg.execute("UPDATE jobs SET payload=%s, record=%s, retry_at=%s, notify_attempts=%s",
+                   (json.dumps(pending), record, retry, attempts))
+        with pytest.raises(ValueError):
+            check_unsent(pg, fields)

@@ -1,5 +1,6 @@
 """Read-only release checks. Do not instantiate a dispatcher or open a second listener."""
 
+import json
 import os
 import sys
 from pathlib import Path
@@ -18,6 +19,16 @@ def require(value):
         raise ValueError("check failed")
 
 
+def check_unsent(db, fields):
+    """仅跳过已成功登记且设计上无需通知的待核对款式。"""
+    for record, retry_at, attempts, payload in db.execute(
+            "SELECT record, retry_at, notify_attempts, payload FROM jobs WHERE sent=0"):
+        require(record and retry_at is None and attempts == 0)
+        row = json.loads(payload)
+        require(row.get(fields["code"]) and fields["owner"] not in row
+                and row.get(fields["body"], "").startswith("【待确认】"))
+
+
 def check(phase):
     candidate = phase == "candidate"
     require(os.geteuid() == 10001)
@@ -32,7 +43,7 @@ def check(phase):
     require(settings.alert_app_id and settings.alert_app_secret)
     for event in EVENT_LABELS:
         load_notifications(settings.fields_path.parent / 'notifications.toml', event)
-    VisualSync(FeishuClient(settings))
+    worker = VisualSync(FeishuClient(settings))
     require(settings.rules_cache_path.parent == Path("/app/cache"))
     require(os.access(settings.rules_cache_path.parent, os.W_OK))
     with postgres() as db, db.transaction(force_rollback=True):
@@ -41,7 +52,7 @@ def check(phase):
         check_progress(db, settings.visual_sync_chat_id)
         if candidate:
             require(not db.execute("SELECT 1 FROM read_retries LIMIT 1").fetchone())
-            require(not db.execute("SELECT 1 FROM jobs WHERE sent=0 LIMIT 1").fetchone())
+            check_unsent(db, worker.config["fields"])
     if not candidate:
         with httpx.Client(base_url="http://127.0.0.1:8000", trust_env=False) as client:
             require(client.get("/health").json() == {"status": "ok"})
