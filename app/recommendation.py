@@ -195,13 +195,13 @@ def recommend(record_id, fields, demand, rule, mapping, feishu):
     active = set(names) - excluded
     if len(set(names.values())) != len(names) or set(config['rotation']) != active or len(config['rotation']) != len(active):
         raise ValueError('人员映射或轮换顺序有重复、缺失')
-    current = {uid for row in feishu.get_records(settings.members_table_id)
-               for uid in user_ids(row['fields'].get(config['member_field']))}
-    # 历史成员可留在负荷表中，参与推荐的成员仍须逐一核对。
-    current -= {names[n] for n in excluded if n in names}
-    if {names[n] for n in active} != current:
-        raise ValueError('成员负荷表与推荐人员配置不一致')
-    loads = workloads(feishu.get_records(feishu.settings.table_id), mapping, current, record_id)
+    roster = {uid for row in feishu.get_records(settings.members_table_id)
+              for uid in user_ids(row['fields'].get(config['member_field']))}
+    # 负荷表也记录轮换外人员。只核对已配置的轮换账号，避免新人自动进入候选池。
+    missing_members = [n for n in config['rotation'] if names[n] not in roster]
+    if missing_members:
+        raise ValueError('成员负荷表缺少轮换成员：' + '、'.join(missing_members))
+    loads = workloads(feishu.get_records(feishu.settings.table_id), mapping, {names[n] for n in active}, record_id)
     def describe(candidates):
         """展示已计入的负载分，并标明暂未计分的任务数。"""
         return ' ｜ '.join(f"{n} {loads[names[n]]['score']:g}" +

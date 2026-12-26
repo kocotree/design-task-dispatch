@@ -533,3 +533,21 @@ def test_inactive_member_in_fixed_product_and_shop_routes(client, keep_history):
     config['shops'][0].update(primary='乙', backup=['甲'])
     path.write_text(json.dumps(config))
     assert run(client, '找对应人员', 'shop', demand)[0]['推荐人'] == []
+
+
+def test_extra_roster_member_does_not_block_or_join_recommendations(platform_client):
+    """负荷表增加轮换外成员时，拼多多仍排除原认领人，新人不自动接单。"""
+    platform_client.data['members'].append(row('new', 人员=[{'id': 'new'}]))
+    platform_client.data['tasks'] = [row('busy', 推荐人=[{'id': 'b'}], 分数=8)]
+    updates, pending = run(platform_client, '找对应人员', 'creative',
+                           {'title': 'XX12345', 'platform': '平台乙'})
+    assert updates['推荐人'] == [{'id': 'b'}]
+    assert '排除原认领人甲' in updates['说明']
+    assert pending[1] == {'b': '乙'}
+    assert run(platform_client, '固定人员（新人）')[0]['推荐人'] == []
+
+
+def test_unconfigured_account_cannot_replace_a_rotation_member(client):
+    client.data['members'][1] = row('new', 人员=[{'id': 'new', 'name': '乙'}])
+    with pytest.raises(ValueError, match='成员负荷表'):
+        run(client)
